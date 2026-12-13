@@ -1,6 +1,6 @@
 // Auth: MG1937
 
-use crate::asc_core::findrefs::locator::field_locator::{FieldFind, FieldLocator};
+use crate::asc_core::findrefs::locator::field_locator::{FieldAccess, FieldFind, FieldLocator};
 use crate::asc_core::findrefs::locator::insn_locator::InsnLocator;
 use crate::asc_core::findrefs::locator::method_locator::{MethodFind, MethodLocator};
 use crate::asc_core::findrefs::locator::string_locator::StringLocator;
@@ -53,6 +53,7 @@ pub struct FindRefOutput {
     pub method: Vec<Option<Vec<u32>>>,
     pub field: Vec<Option<Vec<u32>>>,
     pub mark_idx: Vec<u32>,
+    pub mark_opcode: Vec<u8>,
 }
 
 /// Unified result of a reference query.
@@ -185,6 +186,17 @@ impl<'a> FindRefManager<'a> {
     /// dispatch here is what keeps `extends`/`impl` and opcode queries on one
     /// contract.
     pub fn find_ref(&mut self, find: &FindRefInput, mark: bool) -> Option<FindRefResult> {
+        self.find_ref_with_options(find, mark, FieldAccess::All, None, None)
+    }
+
+    pub fn find_ref_with_options(
+        &mut self,
+        find: &FindRefInput,
+        mark: bool,
+        field_access: FieldAccess,
+        method_descriptor: Option<&str>,
+        field_type: Option<&str>,
+    ) -> Option<FindRefResult> {
         if let Some(target) = find.extends.as_deref() {
             return Some(FindRefResult::ClassDefs(self.scan_extends(target)));
         }
@@ -264,7 +276,26 @@ impl<'a> FindRefManager<'a> {
             let str_loc = self.str_locator.as_ref().unwrap();
             let type_loc = self.type_locator.as_ref().unwrap();
             let method_loc = self.method_locator.as_ref().unwrap();
-            let r = method_loc.locate(m, str_loc, type_loc);
+            let mut r = method_loc.locate(m, str_loc, type_loc);
+            if let Some(desc_filter) = method_descriptor {
+                let compact_filter: String =
+                    desc_filter.chars().filter(|c| !c.is_whitespace()).collect();
+                let dex = self.dex;
+                r.retain(|&mid| {
+                    let method = dex.get_method(mid);
+                    let proto = dex.get_prototype(method.proto_idx);
+                    let full = format!(
+                        "({}){}",
+                        proto.parameters_type().concat(),
+                        dex.get_type(proto.return_type_idx).descriptor
+                    );
+                    if compact_filter.ends_with(')') {
+                        full.starts_with(compact_filter.as_str())
+                    } else {
+                        full == compact_filter
+                    }
+                });
+            }
             if !r.is_empty() {
                 has_idx = true;
             }
@@ -277,7 +308,11 @@ impl<'a> FindRefManager<'a> {
             let str_loc = self.str_locator.as_ref().unwrap();
             let type_loc = self.type_locator.as_ref().unwrap();
             let field_loc = self.field_locator.as_ref().unwrap();
-            let r = field_loc.locate(f, str_loc, type_loc);
+            let mut r = field_loc.locate(f, str_loc, type_loc);
+            if let Some(ty_filter) = field_type {
+                let dex = self.dex;
+                r.retain(|&fid| dex.get_field(fid).type_().descriptor == ty_filter);
+            }
             if !r.is_empty() {
                 has_idx = true;
             }
@@ -304,6 +339,7 @@ impl<'a> FindRefManager<'a> {
                 method: method_result.map(|_| Vec::new()).unwrap_or_default(),
                 field: field_result.map(|_| Vec::new()).unwrap_or_default(),
                 mark_idx: Vec::new(),
+                mark_opcode: Vec::new(),
             }));
         }
 
@@ -313,6 +349,11 @@ impl<'a> FindRefManager<'a> {
         let tp1 = profile.then(std::time::Instant::now);
         let mut scanner = CodeItemScanner::new(insn_locator);
 
+        let field_scan_key = match field_access {
+            FieldAccess::All => "field",
+            FieldAccess::Read => "field_read",
+            FieldAccess::Write => "field_write",
+        };
         let mut scan_map: HashMap<String, Vec<Option<Vec<u32>>>> = HashMap::new();
         if let Some(r) = string_result {
             let v: Vec<Option<Vec<u32>>> = r.into_iter().map(|x| Some(vec![x])).collect();
@@ -328,7 +369,7 @@ impl<'a> FindRefManager<'a> {
         }
         if let Some(r) = field_result {
             let v: Vec<Option<Vec<u32>>> = r.into_iter().map(|x| Some(vec![x])).collect();
-            scan_map.insert("field".to_string(), v);
+            scan_map.insert(field_scan_key.to_string(), v);
         }
 
         scanner.scan(&mut scan_map, mark, insn_locator);
@@ -341,6 +382,7 @@ impl<'a> FindRefManager<'a> {
             );
         }
         let mark_idx = std::mem::take(&mut scanner.mark_idx);
+        let mark_opcode = std::mem::take(&mut scanner.mark_opcode);
 
         let get_or_default =
             |key: &str| -> Vec<Option<Vec<u32>>> { scan_map.get(key).cloned().unwrap_or_default() };
@@ -349,8 +391,9 @@ impl<'a> FindRefManager<'a> {
             string: get_or_default("string"),
             type_: get_or_default("type"),
             method: get_or_default("method"),
-            field: get_or_default("field"),
+            field: get_or_default(field_scan_key),
             mark_idx,
+            mark_opcode,
         }))
     }
 }

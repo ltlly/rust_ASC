@@ -14,6 +14,7 @@
 //!   `dex_reader`; keep its entry point unchanged when it is migrated.
 //! - Do not add a second implementation of the same scan (e.g. scanning bytes in
 //!   the manager instead of using a scanner).
+pub mod callgraph;
 pub mod class_def_item_scan;
 pub mod code_item_scan;
 pub mod method_id_scan;

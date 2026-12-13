@@ -304,15 +304,18 @@ pub(crate) fn _inflate_dex_into_with(
     decompressor: &mut Decompressor,
 ) -> Result<(), String> {
     let comp_view = _compressed_data(buf, entry)?;
-    out.clear();
     match entry.comp_method {
-        0 => out.extend_from_slice(comp_view),
+        0 => {
+            out.clear();
+            out.extend_from_slice(comp_view);
+        }
         8 => {
             let size = entry.uncomp_size as usize;
-            out.reserve(size);
-            // SAFETY: `reserve` guarantees capacity for `size` bytes and every
-            // byte is written by the decompressor before it is observed.
-            unsafe { out.set_len(size) };
+            if out.len() < size {
+                out.resize(size, 0);
+            } else {
+                out.truncate(size);
+            }
             let actual_size = decompressor
                 .deflate_decompress(comp_view, out)
                 .map_err(|error| {
@@ -343,8 +346,7 @@ pub(crate) fn _inflate_dex(
         8 => match stop_event {
             // A single libdeflate call is faster when cancellation is unnecessary.
             None => {
-                let mut data = Vec::with_capacity(entry.uncomp_size as usize);
-                unsafe { data.set_len(entry.uncomp_size as usize) };
+                let mut data = vec![0u8; entry.uncomp_size as usize];
                 let actual_size = Decompressor::new()
                     .deflate_decompress(comp_view, &mut data)
                     .map_err(|error| {
@@ -406,4 +408,76 @@ pub(crate) fn _extract_zip_entry(buf: &[u8], target_name: &str) -> Result<Vec<u8
     }
 
     Err(format!("{target_name} not found in APK"))
+}
+
+/// Read a single ZIP entry directly from an in-memory APK buffer (`mmap`)
+/// without extracting any files to disk.
+///
+/// Stored (`comp_method == 0`) entries return a zero-copy slice borrowed from
+/// `buf`; deflated (`comp_method == 8`) entries inflate only that single entry
+/// into memory. Returns `Ok(None)` when the entry is absent.
+pub(crate) fn _read_zip_entry_cow<'a>(
+    buf: &'a [u8],
+    target_name: &str,
+) -> Result<Option<std::borrow::Cow<'a, [u8]>>, String> {
+    let eocd_off = _find_eocd(buf).ok_or_else(|| "cannot parse APK: invalid ZIP archive".to_owned())?;
+    let cd_size = _STRUCT_I::unpack_from(buf, eocd_off + 12) as usize;
+    let cd_off = _STRUCT_I::unpack_from(buf, eocd_off + 16) as usize;
+    let cd_end = cd_off
+        .checked_add(cd_size)
+        .filter(|&end| end <= buf.len())
+        .ok_or_else(|| "cannot parse APK: truncated ZIP central directory".to_owned())?;
+    let target_bytes = target_name.as_bytes();
+    let mut ptr = cd_off;
+
+    while ptr + 46 <= cd_end {
+        if buf[ptr..ptr + 4] != *_CD_SIG {
+            return Err("bad central directory signature".to_owned());
+        }
+        let name_len = _STRUCT_H::unpack_from(buf, ptr + 28) as usize;
+        let extra_len = _STRUCT_H::unpack_from(buf, ptr + 30) as usize;
+        let comment_len = _STRUCT_H::unpack_from(buf, ptr + 32) as usize;
+        let name_start = ptr + 46;
+        let name_end = name_start
+            .checked_add(name_len)
+            .filter(|&end| end <= cd_end)
+            .ok_or_else(|| "bad central directory entry range".to_owned())?;
+
+        if &buf[name_start..name_end] == target_bytes {
+            let entry = DexEntry {
+                name: target_name.to_owned(),
+                uncomp_size: _STRUCT_I::unpack_from(buf, ptr + 24),
+                comp_size: _STRUCT_I::unpack_from(buf, ptr + 20),
+                local_header_off: _STRUCT_I::unpack_from(buf, ptr + 42),
+                comp_method: _STRUCT_H::unpack_from(buf, ptr + 10),
+            };
+            let comp_view = _compressed_data(buf, &entry)?;
+            return match entry.comp_method {
+                0 => {
+                    if entry.uncomp_size != 0 && comp_view.len() != entry.uncomp_size as usize {
+                        return Err(format!(
+                            "size mismatch for {}: expect {}, got {}",
+                            entry.name,
+                            entry.uncomp_size,
+                            comp_view.len()
+                        ));
+                    }
+                    Ok(Some(std::borrow::Cow::Borrowed(comp_view)))
+                }
+                8 => {
+                    let data = _inflate_dex(buf, &entry, None)?
+                        .ok_or_else(|| "inflate stopped".to_owned())?;
+                    Ok(Some(std::borrow::Cow::Owned(data)))
+                }
+                method => Err(format!("unsupported compression method: {method}")),
+            };
+        }
+
+        ptr = name_end
+            .checked_add(extra_len)
+            .and_then(|off| off.checked_add(comment_len))
+            .ok_or_else(|| "bad central directory entry range".to_owned())?;
+    }
+
+    Ok(None)
 }

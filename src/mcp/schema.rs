@@ -27,6 +27,52 @@ struct GetClass {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct GetMethod {
+    /// Path to the APK to analyze.
+    apk_path: String,
+    /// Dotted class name or Dalvik descriptor of the target class.
+    class_name: String,
+    /// Target method name, optionally including its Dalvik signature.
+    method_name: Option<String>,
+    /// Optional Dalvik parameter or full method descriptor for overload matching.
+    descriptor: Option<String>,
+    /// Emit structured JSON with source, matched methods, and metadata.
+    #[serde(default)]
+    json: bool,
+    /// Positive worker count. Defaults to available CPU count.
+    thread: Option<usize>,
+    /// Optional source output file. Existing files are overwritten. Content is also returned.
+    output: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CallGraphTool {
+    /// Path to the APK to analyze.
+    apk_path: String,
+    /// Dotted class name or Dalvik descriptor of the root class.
+    class_name: String,
+    /// Root method name, optionally including its Dalvik signature.
+    method_name: Option<String>,
+    /// Optional Dalvik parameter or full method descriptor for overload matching.
+    descriptor: Option<String>,
+    /// Traversal direction: callers or callees. Defaults to callees.
+    direction: Option<String>,
+    /// Maximum traversal depth from the root method. Defaults to 2.
+    depth: Option<usize>,
+    /// Maximum graph nodes before truncation. Defaults to 200.
+    max_nodes: Option<usize>,
+    /// Emit structured JSON call graph nodes and edges.
+    #[serde(default)]
+    json: bool,
+    /// Positive worker count. Defaults to available CPU count.
+    thread: Option<usize>,
+    /// Optional call graph output file. Existing files are overwritten. Content is also returned.
+    output: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ListClass {
     /// Path to the APK to analyze.
     apk_path: String,
@@ -84,6 +130,44 @@ struct GetManifest {
     /// Path to the APK to analyze.
     apk_path: String,
     /// Optional XML output file. Existing files are overwritten. Content is also returned.
+    output: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ListRes {
+    /// Path to the APK to analyze.
+    apk_path: String,
+    /// Optional resource type filter such as string, id, layout, or drawable.
+    res_type: Option<String>,
+    /// Optional resource name or symbol prefix filter.
+    prefix: Option<String>,
+    /// Emit parsed resources as a JSON array.
+    #[serde(default)]
+    json: bool,
+    /// Optional resource list output file. When set, stdout is empty. Existing files are overwritten.
+    output: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FindRes {
+    /// Path to the APK to analyze.
+    apk_path: String,
+    /// Optional resource ID, symbol, name, or value search query.
+    query: Option<String>,
+    /// Optional exact resource ID in hexadecimal or decimal form.
+    id: Option<String>,
+    /// Optional resource type filter such as string, id, or layout.
+    res_type: Option<String>,
+    /// Optional resource name or symbol prefix filter.
+    prefix: Option<String>,
+    /// Optional case insensitive substring filter over resource values.
+    value: Option<String>,
+    /// Emit matched resources as a JSON array.
+    #[serde(default)]
+    json: bool,
+    /// Optional resource output file. Existing files are overwritten. Content is also returned.
     output: Option<String>,
 }
 
@@ -150,6 +234,8 @@ enum RefQuery {
         /// Match class_name as a case sensitive descriptor substring.
         #[serde(default)]
         fuzzy_class: bool,
+        /// Optional field access filter: read, write, or all. Defaults to all.
+        access: Option<String>,
     },
 }
 
@@ -183,6 +269,14 @@ fn tool<I: JsonSchema + 'static>(name: &'static str, description: &'static str) 
 pub(super) fn tools() -> Vec<Tool> {
     vec![
         tool::<GetClass>("getclass", "Decompile one or more APK classes to Java like source."),
+        tool::<GetMethod>(
+            "getmethod",
+            "Decompile matching method bodies from a single APK class.",
+        ),
+        tool::<CallGraphTool>(
+            "callgraph",
+            "Trace bounded caller or callee call graphs from an APK method.",
+        ),
         tool::<ListClass>(
             "listclass",
             "List class descriptors from every DEX in an APK.",
@@ -198,6 +292,14 @@ pub(super) fn tools() -> Vec<Tool> {
         tool::<GetManifest>(
             "getmanifest",
             "Decode AndroidManifest.xml to formatted XML.",
+        ),
+        tool::<ListRes>(
+            "listres",
+            "List resources parsed from resources.arsc in an APK.",
+        ),
+        tool::<FindRes>(
+            "findres",
+            "Search APK resources by ID, type, name, or string value.",
         ),
         tool::<FindRefs>(
             "findrefs",
@@ -218,10 +320,14 @@ impl Query {
     pub(super) fn parse(name: &str, args: Value) -> Result<Self, String> {
         let args = match name {
             "getclass" => getclass(serde_json::from_value(args).map_err(invalid_args)?)?,
+            "getmethod" => getmethod(serde_json::from_value(args).map_err(invalid_args)?),
+            "callgraph" => callgraph(serde_json::from_value(args).map_err(invalid_args)?),
             "listclass" => listclass(serde_json::from_value(args).map_err(invalid_args)?),
             "listmethod" => listmethod(serde_json::from_value(args).map_err(invalid_args)?),
             "liststring" => liststring(serde_json::from_value(args).map_err(invalid_args)?),
             "getmanifest" => getmanifest(serde_json::from_value(args).map_err(invalid_args)?),
+            "listres" => listres(serde_json::from_value(args).map_err(invalid_args)?),
+            "findres" => findres(serde_json::from_value(args).map_err(invalid_args)?),
             "findrefs" => findrefs(serde_json::from_value(args).map_err(invalid_args)?),
             "export" => export(serde_json::from_value(args).map_err(invalid_args)?),
             _ => return Err("unknown tool".to_owned()),
@@ -268,6 +374,55 @@ fn getclass(input: GetClass) -> Result<Vec<OsString>, String> {
         }
     }
     Ok(args)
+}
+
+fn getmethod(input: GetMethod) -> Vec<OsString> {
+    let mut args = vec!["getmethod".into()];
+    push_thread(&mut args, input.thread);
+    if input.json {
+        args.push("--json".into());
+    }
+    if let Some(descriptor) = input.descriptor {
+        args.push(format!("--descriptor={descriptor}").into());
+    }
+    push_output(&mut args, input.output);
+    args.push("--".into());
+    args.push(input.apk_path.into());
+    args.push(input.class_name.into());
+    if let Some(method_name) = input.method_name {
+        args.push(method_name.into());
+    }
+    args
+}
+
+fn callgraph(input: CallGraphTool) -> Vec<OsString> {
+    let mut args = vec!["callgraph".into()];
+    push_thread(&mut args, input.thread);
+    if input.json {
+        args.push("--json".into());
+    }
+    if let Some(direction) = input.direction {
+        args.push(format!("--direction={direction}").into());
+    }
+    if let Some(depth) = input.depth {
+        args.push("--depth".into());
+        args.push(depth.to_string().into());
+    }
+    if let Some(max_nodes) = input.max_nodes {
+        args.push("--max-nodes".into());
+        args.push(max_nodes.to_string().into());
+    }
+    if let Some(descriptor) = input.descriptor {
+        args.push(format!("--descriptor={descriptor}").into());
+    }
+    push_output(&mut args, input.output);
+    args.push("--".into());
+    args.push(input.apk_path.into());
+    args.push(input.class_name.into());
+    if let Some(method_name) = input.method_name {
+        args.push(method_name.into());
+    }
+    args
 }
 
 fn listclass(input: ListClass) -> Vec<OsString> {
@@ -327,6 +482,49 @@ fn getmanifest(input: GetManifest) -> Vec<OsString> {
     args
 }
 
+fn listres(input: ListRes) -> Vec<OsString> {
+    let mut args = vec!["listres".into()];
+    if let Some(res_type) = input.res_type {
+        args.push(format!("--type={res_type}").into());
+    }
+    if let Some(prefix) = input.prefix {
+        args.push(format!("--prefix={prefix}").into());
+    }
+    if input.json {
+        args.push("--json".into());
+    }
+    push_output(&mut args, input.output);
+    args.push("--".into());
+    args.push(input.apk_path.into());
+    args
+}
+
+fn findres(input: FindRes) -> Vec<OsString> {
+    let mut args = vec!["findres".into()];
+    if let Some(id) = input.id {
+        args.push(format!("--id={id}").into());
+    }
+    if let Some(res_type) = input.res_type {
+        args.push(format!("--type={res_type}").into());
+    }
+    if let Some(prefix) = input.prefix {
+        args.push(format!("--prefix={prefix}").into());
+    }
+    if let Some(value) = input.value {
+        args.push(format!("--value={value}").into());
+    }
+    if input.json {
+        args.push("--json".into());
+    }
+    push_output(&mut args, input.output);
+    args.push("--".into());
+    args.push(input.apk_path.into());
+    if let Some(query) = input.query {
+        args.push(query.into());
+    }
+    args
+}
+
 fn findrefs(input: FindRefs) -> Vec<OsString> {
     let mut args = vec!["findrefs".into()];
     push_thread(&mut args, input.thread);
@@ -371,7 +569,14 @@ fn findrefs(input: FindRefs) -> Vec<OsString> {
             name,
             class_name,
             fuzzy_class,
-        } => push_member(&mut args, "field", name, class_name, fuzzy_class),
+            access,
+        } => {
+            push_member(&mut args, "field", name, class_name, fuzzy_class);
+            if let Some(access) = access {
+                args.push("--access".into());
+                args.push(access.into());
+            }
+        }
     }
     push_output(&mut args, input.output);
     args

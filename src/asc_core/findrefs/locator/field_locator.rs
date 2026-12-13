@@ -3,10 +3,31 @@
 use crate::asc_core::findrefs::locator::base_locator::{_debug_log, BaseLocator};
 use crate::asc_core::findrefs::locator::string_locator::StringLocator;
 use crate::asc_core::findrefs::locator::type_locator::TypeLocator;
-use crate::asc_core::utils::structs::{_STRUCT_HHI, _STRUCT_I};
+use crate::asc_core::utils::structs::_STRUCT_HHI;
 use crate::asc_core::utils::tinydex::DEX;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FieldAccess {
+    #[default]
+    All,
+    Read,
+    Write,
+}
+
+impl FieldAccess {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "read" => Ok(Self::Read),
+            "write" => Ok(Self::Write),
+            other => Err(format!(
+                "Invalid field access mode '{other}'. Expected one of: read, write, all."
+            )),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct FieldFind {

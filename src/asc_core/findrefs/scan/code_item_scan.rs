@@ -90,18 +90,40 @@ use crate::asc_core::findrefs::locator::insn_locator::InsnLocator;
 use std::collections::{HashMap, HashSet};
 
 
+#[inline]
+pub fn is_field_read_opcode(op: u8) -> bool {
+    matches!(op, 0x52..=0x58 | 0x60..=0x66)
+}
+
+#[inline]
+pub fn is_field_write_opcode(op: u8) -> bool {
+    matches!(op, 0x59..=0x5f | 0x67..=0x6d)
+}
+
 // scan type -> tuple of (opcode byte values, referenced idx width in bytes)
 // the referenced idx always starts two bytes after its opcode byte
 fn _idx_groups(idx_type: &str) -> &[(&[u8], usize)] {
+    const FIELD_READ_BYTES: &[u8] = &[
+        0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
+        0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
+    ];
+    const FIELD_WRITE_BYTES: &[u8] = &[
+        0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f,
+        0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d,
+    ];
     const FIELD_BYTES: &[u8] = &[0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f,
                                   0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d];
     const METHOD_BYTES: &[u8] = &[0x6e, 0x6f, 0x70, 0x71, 0x72, 0x74, 0x75, 0x76, 0x77, 0x78, 0xfa, 0xfb];
     const TYPE_BYTES: &[u8] = &[0x1c, 0x1f, 0x20, 0x22, 0x23, 0x24, 0x25];
+    const CALL_SITE_BYTES: &[u8] = &[0xfc, 0xfd];
     match idx_type {
         "string" => &[(&[0x1a], 2usize), (&[0x1b], 4usize)],
         "type" => &[(TYPE_BYTES, 2usize)],
         "field" => &[(FIELD_BYTES, 2usize)],
+        "field_read" => &[(FIELD_READ_BYTES, 2usize)],
+        "field_write" => &[(FIELD_WRITE_BYTES, 2usize)],
         "method" => &[(METHOD_BYTES, 2usize)],
+        "call_site" => &[(CALL_SITE_BYTES, 2usize)],
         _ => &[],
     }
 }
@@ -163,6 +185,7 @@ pub struct CodeItemScanner<'a> {
     pub buf: &'a [u8],
     pub submem: &'a [u8],
     pub mark_idx: Vec<u32>,
+    pub mark_opcode: Vec<u8>,
 }
 
 impl<'a> CodeItemScanner<'a> {
@@ -176,6 +199,7 @@ impl<'a> CodeItemScanner<'a> {
             buf,
             submem: &buf[off_start as usize .. off_end as usize],
             mark_idx: Vec::new(),
+            mark_opcode: Vec::new(),
         }
     }
 
@@ -183,7 +207,17 @@ impl<'a> CodeItemScanner<'a> {
     // approach. For 1-4 opcode values, memchr uses SIMD internally. For larger sets
     // (field=28, method=12, type=7) fall back to mask-table loop.
     // The exact idx check below still runs on every survivor.
-    fn _scan_code_item_dense(&self, opcode_values: &[u8], idxs: &HashSet<u32>, idx_width: usize, mark: bool, matched_offset: &mut Vec<u32>, mark_idx: &mut Vec<u32>) {
+    #[allow(clippy::too_many_arguments)]
+    fn _scan_code_item_dense(
+        &self,
+        opcode_values: &[u8],
+        idxs: &HashSet<u32>,
+        idx_width: usize,
+        mark: bool,
+        matched_offset: &mut Vec<u32>,
+        mark_idx: &mut Vec<u32>,
+        mark_opcode: &mut Vec<u8>,
+    ) {
         let off_start = self.off_start as usize;
         let raw = self.submem;
         let raw_len = raw.len();
@@ -199,7 +233,10 @@ impl<'a> CodeItemScanner<'a> {
             for start in memchr::memchr_iter(op, raw) {
                 if let Some(idx) = check_idx(start) {
                     matched_offset.push((start + off_start) as u32);
-                    if mark { mark_idx.push(idx); }
+                    if mark {
+                        mark_idx.push(idx);
+                        mark_opcode.push(raw[start]);
+                    }
                 }
             }
             return;
@@ -218,7 +255,10 @@ impl<'a> CodeItemScanner<'a> {
                 for start in memchr::memchr_iter(op, raw) {
                     if let Some(idx) = check_idx(start) {
                         matched_offset.push((start + off_start) as u32);
-                        if mark { mark_idx.push(idx); }
+                        if mark {
+                            mark_idx.push(idx);
+                            mark_opcode.push(raw[start]);
+                        }
                     }
                 }
             }
@@ -227,7 +267,10 @@ impl<'a> CodeItemScanner<'a> {
                 for start in memchr::memchr2_iter(a, b, raw) {
                     if let Some(idx) = check_idx(start) {
                         matched_offset.push((start + off_start) as u32);
-                        if mark { mark_idx.push(idx); }
+                        if mark {
+                            mark_idx.push(idx);
+                            mark_opcode.push(raw[start]);
+                        }
                     }
                 }
             }
@@ -236,7 +279,10 @@ impl<'a> CodeItemScanner<'a> {
                 for start in memchr::memchr3_iter(a, b, c, raw) {
                     if let Some(idx) = check_idx(start) {
                         matched_offset.push((start + off_start) as u32);
-                        if mark { mark_idx.push(idx); }
+                        if mark {
+                            mark_idx.push(idx);
+                            mark_opcode.push(raw[start]);
+                        }
                     }
                 }
             }
@@ -261,6 +307,7 @@ impl<'a> CodeItemScanner<'a> {
                             matched_offset.push((start + off_start) as u32);
                             if mark {
                                 mark_idx.push(idx as u32);
+                                mark_opcode.push(raw[start]);
                             }
                         }
                         start += 2;
@@ -273,7 +320,10 @@ impl<'a> CodeItemScanner<'a> {
                     let idx = u32::from_le_bytes([raw[start + 2], raw[start + 3], raw[start + 4], raw[start + 5]]);
                     if idx_mask[idx as usize] == 0 { continue; }
                     matched_offset.push((start + off_start) as u32);
-                    if mark { mark_idx.push(idx); }
+                    if mark {
+                        mark_idx.push(idx);
+                        mark_opcode.push(raw[start]);
+                    }
                 }
             }
         }
@@ -281,15 +331,23 @@ impl<'a> CodeItemScanner<'a> {
 
     // if mark is True, record correspond idx for offset
     fn _scan_code_item(&mut self, idx_type: &str, idxs: &HashSet<u32>, mark: bool) -> Vec<u32> {
-        let off_start = self.off_start as usize;
-        let submem = self.submem;
         let mut matched_offset = Vec::new();
         let mut mark_idx = Vec::new();
+        let mut mark_opcode = Vec::new();
         self.mark_idx = Vec::new(); // reset, will reassign below
+        self.mark_opcode = Vec::new();
 
         let groups = _idx_groups(idx_type);
         for &(opcode_values, idx_width) in groups {
-            self._scan_code_item_dense(opcode_values, idxs, idx_width, mark, &mut matched_offset, &mut mark_idx);
+            self._scan_code_item_dense(
+                opcode_values,
+                idxs,
+                idx_width,
+                mark,
+                &mut matched_offset,
+                &mut mark_idx,
+                &mut mark_opcode,
+            );
         }
 
         if groups.len() > 1 {
@@ -303,10 +361,14 @@ impl<'a> CodeItemScanner<'a> {
                 let sorted_mark_idx: Vec<u32> = indices.iter().map(|&i| mark_idx[i]).collect();
                 mark_idx.clear();
                 mark_idx.extend(sorted_mark_idx);
+                let sorted_mark_opcode: Vec<u8> = indices.iter().map(|&i| mark_opcode[i]).collect();
+                mark_opcode.clear();
+                mark_opcode.extend(sorted_mark_opcode);
             }
         }
 
         self.mark_idx = mark_idx;
+        self.mark_opcode = mark_opcode;
         matched_offset
     }
 

@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use dex_fixture::{make_dex, make_instance_field_dex, make_invoke_dex};
+use dex_fixture::{make_dex, make_instance_field_dex, make_invoke_dex, make_static_field_dex};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use zip_fixture::{CompressionMethod, write_apk};
@@ -165,12 +165,16 @@ fn exposes_six_documented_cli_wrappers() {
     assert_eq!(
         names,
         [
+            "callgraph",
             "export",
             "findrefs",
+            "findres",
             "getclass",
             "getmanifest",
+            "getmethod",
             "listclass",
             "listmethod",
+            "listres",
             "liststring"
         ]
     );
@@ -196,7 +200,9 @@ fn exposes_six_documented_cli_wrappers() {
         let output = tool["inputSchema"]["properties"]["output"]["description"]
             .as_str()
             .unwrap();
-        if ["listclass", "listmethod", "liststring"].contains(&tool["name"].as_str().unwrap()) {
+        if ["listclass", "listmethod", "listres", "liststring"]
+            .contains(&tool["name"].as_str().unwrap())
+        {
             assert!(output.contains("stdout is empty."));
         } else {
             assert!(output.contains("Content is also returned."));
@@ -543,6 +549,230 @@ fn cli_failures_are_isolated_and_the_server_remains_usable() {
     let result = client.call("listclass", json!({"apk_path":path}));
     assert_eq!(result["isError"], false);
     assert_eq!(text(&result), "Lexample/Test;\n");
+    client.finish();
+}
+
+fn minimal_arsc() -> Vec<u8> {
+    fn pool(strings: &[&str]) -> Vec<u8> {
+        let mut data = Vec::new();
+        let mut offs = Vec::with_capacity(strings.len());
+        for s in strings {
+            offs.push(data.len() as u32);
+            data.push(s.encode_utf16().count() as u8);
+            data.push(s.len() as u8);
+            data.extend_from_slice(s.as_bytes());
+            data.push(0);
+        }
+        while !data.len().is_multiple_of(4) {
+            data.push(0);
+        }
+        let header_size: u16 = 28;
+        let strings_start: u32 = u32::from(header_size) + (strings.len() as u32) * 4;
+        let total_size: u32 = strings_start + data.len() as u32;
+        let mut out = Vec::with_capacity(total_size as usize);
+        out.extend_from_slice(&0x0001u16.to_le_bytes());
+        out.extend_from_slice(&header_size.to_le_bytes());
+        out.extend_from_slice(&total_size.to_le_bytes());
+        out.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0x0100u32.to_le_bytes());
+        out.extend_from_slice(&strings_start.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for off in offs {
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        out.extend_from_slice(&data);
+        out
+    }
+
+    let global = pool(&["https://mcp.example.com"]);
+    let types = pool(&["string"]);
+    let keys = pool(&["endpoint"]);
+
+    let mut spec = Vec::new();
+    spec.extend_from_slice(&0x0202u16.to_le_bytes());
+    spec.extend_from_slice(&16u16.to_le_bytes());
+    spec.extend_from_slice(&20u32.to_le_bytes());
+    spec.push(1);
+    spec.push(0);
+    spec.extend_from_slice(&0u16.to_le_bytes());
+    spec.extend_from_slice(&1u32.to_le_bytes());
+    spec.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut tchunk = Vec::new();
+    let header_size: u16 = 84;
+    let entries_start: u32 = u32::from(header_size) + 4;
+    let total_size: u32 = entries_start + 16;
+    tchunk.extend_from_slice(&0x0201u16.to_le_bytes());
+    tchunk.extend_from_slice(&header_size.to_le_bytes());
+    tchunk.extend_from_slice(&total_size.to_le_bytes());
+    tchunk.push(1);
+    tchunk.push(0);
+    tchunk.extend_from_slice(&0u16.to_le_bytes());
+    tchunk.extend_from_slice(&1u32.to_le_bytes());
+    tchunk.extend_from_slice(&entries_start.to_le_bytes());
+    tchunk.extend_from_slice(&64u32.to_le_bytes());
+    tchunk.resize(tchunk.len() + 60, 0);
+    tchunk.extend_from_slice(&0u32.to_le_bytes()); // entry 0 offset
+    tchunk.extend_from_slice(&8u16.to_le_bytes());
+    tchunk.extend_from_slice(&0u16.to_le_bytes());
+    tchunk.extend_from_slice(&0u32.to_le_bytes()); // key 0 ("endpoint")
+    tchunk.extend_from_slice(&8u16.to_le_bytes());
+    tchunk.push(0);
+    tchunk.push(0x03); // String
+    tchunk.extend_from_slice(&0u32.to_le_bytes()); // global[0]
+
+    let pkg_header: u16 = 288;
+    let mut pkg_body = Vec::new();
+    pkg_body.extend_from_slice(&types);
+    pkg_body.extend_from_slice(&keys);
+    pkg_body.extend_from_slice(&spec);
+    pkg_body.extend_from_slice(&tchunk);
+    let pkg_total = u32::from(pkg_header) + pkg_body.len() as u32;
+    let mut pkg = Vec::with_capacity(pkg_total as usize);
+    pkg.extend_from_slice(&0x0200u16.to_le_bytes());
+    pkg.extend_from_slice(&pkg_header.to_le_bytes());
+    pkg.extend_from_slice(&pkg_total.to_le_bytes());
+    pkg.extend_from_slice(&0x7fu32.to_le_bytes());
+    let mut name = [0u8; 256];
+    for (i, u) in "example.app".encode_utf16().enumerate() {
+        name[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+    }
+    pkg.extend_from_slice(&name);
+    pkg.extend_from_slice(&u32::from(pkg_header).to_le_bytes());
+    pkg.extend_from_slice(&0u32.to_le_bytes());
+    pkg.extend_from_slice(&(u32::from(pkg_header) + types.len() as u32).to_le_bytes());
+    pkg.extend_from_slice(&0u32.to_le_bytes());
+    pkg.extend_from_slice(&0u32.to_le_bytes());
+    pkg.extend_from_slice(&pkg_body);
+
+    let table_total = 12 + global.len() as u32 + pkg.len() as u32;
+    let mut out = Vec::with_capacity(table_total as usize);
+    out.extend_from_slice(&0x0002u16.to_le_bytes());
+    out.extend_from_slice(&12u16.to_le_bytes());
+    out.extend_from_slice(&table_total.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&global);
+    out.extend_from_slice(&pkg);
+    out
+}
+
+#[test]
+fn new_jadx_parity_mcp_tools_match_cli_and_support_json() {
+    let dir = tempdir().unwrap();
+    let apk = dir.path().join("parity.apk");
+    let arsc = minimal_arsc();
+    write_apk(
+        &apk,
+        &[
+            ("classes.dex", &make_invoke_dex()),
+            ("classes2.dex", &make_static_field_dex()),
+            ("resources.arsc", &arsc),
+        ],
+        CompressionMethod::Deflated,
+    );
+    let path = apk.to_string_lossy().into_owned();
+    let mut client = Client::new();
+
+    // listres
+    let res = client.call("listres", json!({"apk_path": path, "json": true}));
+    assert_eq!(res["isError"], false, "{res}");
+    assert_eq!(
+        text(&res),
+        cli_stdout(["listres", "--json", &path].map(OsString::from))
+    );
+    assert!(text(&res).contains("R.string.endpoint"), "{res}");
+
+    // findres by value
+    let found = client.call(
+        "findres",
+        json!({"apk_path": path, "value": "mcp.example.com", "json": true}),
+    );
+    assert_eq!(found["isError"], false, "{found}");
+    assert_eq!(
+        text(&found),
+        cli_stdout(["findres", "--value", "mcp.example.com", "--json", &path].map(OsString::from))
+    );
+
+    // getmethod
+    let gm = client.call(
+        "getmethod",
+        json!({"apk_path": path, "class_name": "example.Test", "method_name": "run", "json": true}),
+    );
+    assert_eq!(gm["isError"], false, "{gm}");
+    assert_eq!(
+        text(&gm),
+        cli_stdout(["getmethod", "--json", &path, "example.Test", "run"].map(OsString::from))
+    );
+    assert!(text(&gm).contains("callToMethod"), "{gm}");
+
+    // callgraph
+    let cg = client.call(
+        "callgraph",
+        json!({
+            "apk_path": path,
+            "class_name": "example.Test",
+            "method_name": "run",
+            "direction": "callees",
+            "depth": 2,
+            "json": true
+        }),
+    );
+    assert_eq!(cg["isError"], false, "{cg}");
+    assert_eq!(
+        text(&cg),
+        cli_stdout(
+            [
+                "callgraph",
+                "--direction",
+                "callees",
+                "--depth",
+                "2",
+                "--json",
+                &path,
+                "example.Test",
+                "run"
+            ]
+            .map(OsString::from)
+        )
+    );
+    assert!(text(&cg).contains("callToMethod"), "{cg}");
+
+    // findrefs field with access filter (static sget read on Lexample/Statics;->SECOND)
+    let fref = client.call(
+        "findrefs",
+        json!({
+            "apk_path": path,
+            "json": true,
+            "query": {
+                "kind": "field",
+                "name": "SECOND",
+                "class_name": "example.Statics",
+                "access": "read"
+            }
+        }),
+    );
+    assert_eq!(fref["isError"], false, "{fref}");
+    assert_eq!(
+        text(&fref),
+        cli_stdout(
+            [
+                "findrefs",
+                "--json",
+                &path,
+                "field",
+                "SECOND",
+                "--class",
+                "example.Statics",
+                "--access",
+                "read"
+            ]
+            .map(OsString::from)
+        )
+    );
+    assert!(text(&fref).contains("\"read\""), "{fref}");
+    // Zero disk cache files created in APK directory
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     client.finish();
 }
 

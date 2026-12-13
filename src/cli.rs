@@ -11,10 +11,18 @@ use serde::Serialize;
 use crate::asc_client::apk_handler::ApkHandler;
 use crate::asc_client::asc_handler::{AscHandler, FindRefsDisplayOptions};
 use crate::asc_client::manifest_handler::get_manifest_xml;
+use crate::asc_client::resource_handler::parse_resource_id;
 use crate::asc_core::findrefs::findrefs_manager::FindRefInput;
-use crate::asc_core::findrefs::locator::field_locator::FieldFind;
+use crate::asc_core::findrefs::locator::field_locator::{FieldAccess, FieldFind};
 use crate::asc_core::findrefs::locator::method_locator::MethodFind;
-use crate::asc_core::utils::decompiler::{MemberKind, MemberReference};
+use crate::asc_core::findrefs::scan::callgraph::{CallDirection, compact_descriptor};
+use crate::asc_core::utils::decompiler::{
+    MatchedMethodInfo, MemberKind, MemberReference, ResourceReference,
+};
+use crate::asc_core::utils::normalize::{
+    normalize_class_descriptor, normalize_class_prefix, normalize_type_query,
+    parse_findrefs_field_query, parse_findrefs_method_query, parse_target_class_and_method,
+};
 
 #[derive(Serialize)]
 struct MemberRefDto<'a> {
@@ -47,6 +55,30 @@ impl<'a> From<&'a MemberReference> for MemberRefDto<'a> {
 }
 
 #[derive(Serialize)]
+struct ResourceRefDto<'a> {
+    start: usize,
+    end: usize,
+    id: u32,
+    hex_id: String,
+    symbol: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<&'a str>,
+}
+
+impl<'a> From<&'a ResourceReference> for ResourceRefDto<'a> {
+    fn from(r: &'a ResourceReference) -> Self {
+        Self {
+            start: r.start,
+            end: r.end,
+            id: r.id,
+            hex_id: format!("0x{:08x}", r.id),
+            symbol: &r.symbol,
+            value: r.value.as_deref(),
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct GetClassJsonItem<'a> {
     class: &'a str,
     status: &'static str,
@@ -56,8 +88,41 @@ struct GetClassJsonItem<'a> {
     source: Option<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     member_references: Vec<MemberRefDto<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    resource_references: Vec<ResourceRefDto<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct MatchedMethodDto<'a> {
+    name: &'a str,
+    descriptor: String,
+    is_static: bool,
+    synthetic: bool,
+}
+
+impl<'a> From<&'a MatchedMethodInfo> for MatchedMethodDto<'a> {
+    fn from(m: &'a MatchedMethodInfo) -> Self {
+        Self {
+            name: &m.name,
+            descriptor: compact_descriptor(&m.descriptor),
+            is_static: (m.access_flags & 0x0008) != 0,
+            synthetic: (m.access_flags & 0x1000) != 0,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct GetMethodJsonItem<'a> {
+    class: &'a str,
+    dex: &'a str,
+    matched_methods: Vec<MatchedMethodDto<'a>>,
+    source: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    member_references: Vec<MemberRefDto<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    resource_references: Vec<ResourceRefDto<'a>>,
 }
 
 fn _load_classes_from_file(path: &str) -> Result<Vec<String>, String> {
@@ -75,70 +140,7 @@ fn _load_classes_from_file(path: &str) -> Result<Vec<String>, String> {
 }
 
 fn _format_class_name(name: &str) -> Result<String, String> {
-    if name.is_empty() {
-        return Err("Class name cannot be empty".to_owned());
-    }
-    if name.starts_with('L') && name.ends_with(';') && name.contains('/') {
-        return Ok(name.to_owned());
-    }
-    let mut name = name.replace('.', "/");
-    if !name.starts_with('L') {
-        name = format!("L{name}");
-    }
-    if !name.ends_with(';') {
-        name.push(';');
-    }
-    Ok(name)
-}
-
-fn _normalize_class_query(name: Option<&str>, fuzzy: bool) -> Result<Option<String>, String> {
-    let Some(name) = name else {
-        return Ok(None);
-    };
-    if fuzzy {
-        return Ok(Some(if name.contains('.') && !name.contains('/') {
-            name.replace('.', "/")
-        } else {
-            name.to_owned()
-        }));
-    }
-    _format_class_name(name).map(Some)
-}
-
-fn _build_member_find(
-    key: &str,
-    clz: Option<&str>,
-    clz_fuzzy: bool,
-    name: Option<&str>,
-) -> Result<FindRefInput, String> {
-    let clz = clz.filter(|value| !value.is_empty());
-    let name = name.filter(|value| !value.is_empty());
-    if clz.is_none() && name.is_none() {
-        return Err(format!(
-            "{key} query needs at least one of class or {key} name"
-        ));
-    }
-
-    let class = _normalize_class_query(clz, clz_fuzzy)?.map(|value| (value, !clz_fuzzy));
-    match key {
-        "method" => Ok(FindRefInput {
-            string: None,
-            type_: None,
-            method: Some(MethodFind::new(class, name.map(str::to_owned))),
-            field: None,
-            extends: None,
-            impl_: None,
-        }),
-        "field" => Ok(FindRefInput {
-            string: None,
-            type_: None,
-            method: None,
-            field: Some(FieldFind::new(class, name.map(str::to_owned))),
-            extends: None,
-            impl_: None,
-        }),
-        _ => Err(format!("Unknown member type: {key}")),
-    }
+    normalize_class_descriptor(name)
 }
 
 fn _get_find_query(args: &ArgMatches) -> Result<(String, FindRefInput, FindRefsDisplayOptions), String> {
@@ -160,13 +162,10 @@ fn _get_find_query(args: &ArgMatches) -> Result<(String, FindRefInput, FindRefsD
             }
         }
         "type" => {
-            let value = find_args.get_one::<String>("value").map(|v| {
-                if v.contains('.') && !v.contains('/') {
-                    v.replace('.', "/")
-                } else {
-                    v.clone()
-                }
-            });
+            let value = find_args
+                .get_one::<String>("value")
+                .map(|v| normalize_type_query(v))
+                .transpose()?;
             FindRefInput {
                 string: None,
                 type_: value,
@@ -187,14 +186,61 @@ fn _get_find_query(args: &ArgMatches) -> Result<(String, FindRefInput, FindRefsD
                 impl_: (find_type == "impl").then_some(target),
             }
         }
-        "method" | "field" => _build_member_find(
-            find_type,
-            find_args
-                .get_one::<String>("class_name")
-                .map(String::as_str),
-            find_args.get_flag("fuzzy_class"),
-            find_args.get_one::<String>("name").map(String::as_str),
-        )?,
+        "method" => {
+            let fuzzy_class = find_args.get_flag("fuzzy_class");
+            let parsed = parse_findrefs_method_query(
+                find_args
+                    .get_one::<String>("class_name")
+                    .map(String::as_str),
+                find_args.get_one::<String>("name").map(String::as_str),
+                fuzzy_class,
+            )?;
+            let class = parsed.class.map(|c| (c, !fuzzy_class));
+            let has_descriptor = parsed.descriptor.is_some();
+            display.method_descriptor = parsed.descriptor;
+            let method_find = if has_descriptor {
+                MethodFind::new_exact(class, parsed.name)
+            } else {
+                MethodFind::new(class, parsed.name)
+            };
+            FindRefInput {
+                string: None,
+                type_: None,
+                method: Some(method_find),
+                field: None,
+                extends: None,
+                impl_: None,
+            }
+        }
+        "field" => {
+            let fuzzy_class = find_args.get_flag("fuzzy_class");
+            let parsed = parse_findrefs_field_query(
+                find_args
+                    .get_one::<String>("class_name")
+                    .map(String::as_str),
+                find_args.get_one::<String>("name").map(String::as_str),
+                fuzzy_class,
+            )?;
+            if let Some(access_raw) = find_args.get_one::<String>("access") {
+                display.field_access = FieldAccess::parse(access_raw)?;
+            }
+            let has_type = parsed.field_type.is_some();
+            display.field_type = parsed.field_type;
+            let class = parsed.class.map(|c| (c, !fuzzy_class));
+            let field_find = if has_type {
+                FieldFind::new_exact(class, parsed.name)
+            } else {
+                FieldFind::new(class, parsed.name)
+            };
+            FindRefInput {
+                string: None,
+                type_: None,
+                method: None,
+                field: Some(field_find),
+                extends: None,
+                impl_: None,
+            }
+        }
         _ => return Err(format!("Unknown find type: {find_type}")),
     };
     Ok((find_type.to_owned(), find, display))
@@ -243,7 +289,9 @@ fn _handle_getclass(args: &ArgMatches, mut out: impl Write) -> Result<(), String
             .try_get_class_dex(dalvik_class)?
             .ok_or_else(|| format!("Class {dalvik_class} not found in APK."))?;
         let t_hit_end = Instant::now();
-        let source_code = AscHandler::new(debug).getclass(&dex_buf, dalvik_class);
+        let resources = apk_handler.resource_resolver();
+        let source_code =
+            AscHandler::new(debug).getclass_with_resources(&dex_buf, dalvik_class, resources);
         let t_end = Instant::now();
 
         if debug {
@@ -266,7 +314,7 @@ fn _handle_getclass(args: &ArgMatches, mut out: impl Write) -> Result<(), String
         return Ok(());
     }
 
-    let results = apk_handler.try_get_classes_batch(&targets, json_output)?;
+    let results = apk_handler.try_get_classes_batch_full(&targets, json_output)?;
     let t_end = Instant::now();
 
     if debug {
@@ -282,12 +330,13 @@ fn _handle_getclass(args: &ArgMatches, mut out: impl Write) -> Result<(), String
         let items: Vec<GetClassJsonItem<'_>> = results
             .iter()
             .map(|(cls, entry)| match entry {
-                Some((dex_name, source, refs)) => GetClassJsonItem {
+                Some((dex_name, source, refs, res_refs)) => GetClassJsonItem {
                     class: cls.as_str(),
                     status: "ok",
                     dex: Some(dex_name.as_str()),
                     source: Some(source.as_str()),
                     member_references: refs.iter().map(MemberRefDto::from).collect(),
+                    resource_references: res_refs.iter().map(ResourceRefDto::from).collect(),
                     error: None,
                 },
                 None => {
@@ -298,6 +347,7 @@ fn _handle_getclass(args: &ArgMatches, mut out: impl Write) -> Result<(), String
                         dex: None,
                         source: None,
                         member_references: Vec::new(),
+                        resource_references: Vec::new(),
                         error: Some(format!("Class {cls} not found in APK.")),
                     }
                 }
@@ -322,7 +372,7 @@ fn _handle_getclass(args: &ArgMatches, mut out: impl Write) -> Result<(), String
     let mut missing = Vec::new();
     for (idx, (cls, entry)) in results.iter().enumerate() {
         match entry {
-            Some((dex_name, source, _)) => {
+            Some((dex_name, source, _, _)) => {
                 if idx > 0 && !combined.ends_with('\n') {
                     combined.push('\n');
                 }
@@ -603,17 +653,7 @@ fn _handle_export(args: &ArgMatches) -> Result<(), String> {
     let prefix = args
         .get_one::<String>("prefix")
         .map(String::as_str)
-        .map(str::trim)
-        .map(|p| {
-            if p.is_empty() {
-                return Err("Class prefix cannot be empty".to_owned());
-            }
-            Ok(if p.starts_with('L') {
-                p.to_owned()
-            } else {
-                format!("L{}", p.replace('.', "/"))
-            })
-        })
+        .map(normalize_class_prefix)
         .transpose()?;
     let classes_whitelist = args
         .get_one::<String>("classes_file")
@@ -626,6 +666,10 @@ fn _handle_export(args: &ArgMatches) -> Result<(), String> {
     let matched_classes = std::sync::Arc::new(std::sync::Mutex::new(HashSet::new()));
 
     let mut options = ExportOptions::default().with_threads(thread);
+    let apk_handler = ApkHandler::new(apk_path, debug, thread);
+    if let Some(resolver) = apk_handler.resource_resolver() {
+        options = options.with_resource_resolver(resolver);
+    }
     if debug {
         options = options.with_progress(_export_progress);
     }
@@ -686,6 +730,236 @@ fn _handle_getmanifest(args: &ArgMatches, mut out: impl Write) -> Result<(), Str
     if args.get_flag("debug") {
         eprintln!(
             "[DEBUG] Total Execution Time: {:.2} us",
+            t_start.elapsed().as_secs_f64() * 1_000_000.0
+        );
+    }
+    Ok(())
+}
+
+fn _handle_listres(args: &ArgMatches, mut out: impl Write) -> Result<(), String> {
+    let t_start = Instant::now();
+    let apk_path = args.get_one::<String>("apk_path").unwrap();
+    let debug = args.get_flag("debug");
+    let json_output = args.get_flag("json");
+    let res_type = args.get_one::<String>("res_type").map(String::as_str);
+    let prefix = args.get_one::<String>("prefix").map(String::as_str);
+
+    let handler = ApkHandler::new(apk_path, debug, 1);
+    let table = handler.try_require_resources()?;
+    let entries = table.list(res_type, prefix);
+
+    let text = if json_output {
+        serde_json::to_string_pretty(&entries)
+            .map_err(|error| format!("cannot serialize JSON: {error}"))?
+    } else {
+        entries
+            .iter()
+            .map(|entry| entry.format_line())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    if let Some(output) = args.get_one::<String>("output") {
+        if text.is_empty() && !json_output {
+            fs::write(output, "").map_err(|error| format!("cannot write {output}: {error}"))?;
+        } else {
+            write_text(output, &text)?;
+        }
+    } else if !text.is_empty() || json_output {
+        writeln!(out, "{text}").map_err(|e| format!("cannot write output: {e}"))?;
+    }
+
+    if debug {
+        eprintln!(
+            "[DEBUG] listres count={} total={:.2} us",
+            entries.len(),
+            t_start.elapsed().as_secs_f64() * 1_000_000.0
+        );
+    }
+    Ok(())
+}
+
+fn _handle_findres(args: &ArgMatches, mut out: impl Write) -> Result<(), String> {
+    let t_start = Instant::now();
+    let apk_path = args.get_one::<String>("apk_path").unwrap();
+    let debug = args.get_flag("debug");
+    let json_output = args.get_flag("json");
+    let query = args.get_one::<String>("query").map(String::as_str);
+    let id_raw = args.get_one::<String>("id").map(String::as_str);
+    let res_type = args.get_one::<String>("res_type").map(String::as_str);
+    let prefix = args.get_one::<String>("prefix").map(String::as_str);
+    let value = args.get_one::<String>("value").map(String::as_str);
+
+    if query.is_none_or(|s| s.trim().is_empty())
+        && id_raw.is_none_or(|s| s.trim().is_empty())
+        && res_type.is_none_or(|s| s.trim().is_empty())
+        && prefix.is_none_or(|s| s.trim().is_empty())
+        && value.is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(
+            "findres needs a query or at least one filter (--id, --type, --prefix, --value)"
+                .to_owned(),
+        );
+    }
+
+    let parsed_id = match id_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(parse_resource_id(raw).ok_or_else(|| {
+            format!(
+                "Invalid resource ID '{raw}'. Expected hex (e.g. 0x7f0b0005) or decimal integer."
+            )
+        })?),
+        None => None,
+    };
+
+    let handler = ApkHandler::new(apk_path, debug, 1);
+    let table = handler.try_require_resources()?;
+    let entries = table.find(query, parsed_id, res_type, prefix, value);
+
+    let text = if json_output {
+        serde_json::to_string_pretty(&entries)
+            .map_err(|error| format!("cannot serialize JSON: {error}"))?
+    } else {
+        entries
+            .iter()
+            .map(|entry| entry.format_line())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    if let Some(output) = args.get_one::<String>("output") {
+        if text.is_empty() && !json_output {
+            fs::write(output, "").map_err(|error| format!("cannot write {output}: {error}"))?;
+        } else {
+            write_text(output, &text)?;
+        }
+    }
+    if !text.is_empty() || json_output {
+        writeln!(out, "{text}").map_err(|e| format!("cannot write output: {e}"))?;
+    }
+
+    if debug {
+        eprintln!(
+            "[DEBUG] findres count={} total={:.2} us",
+            entries.len(),
+            t_start.elapsed().as_secs_f64() * 1_000_000.0
+        );
+    }
+    Ok(())
+}
+
+fn _handle_getmethod(args: &ArgMatches, mut out: impl Write) -> Result<(), String> {
+    let t_start = Instant::now();
+    let apk_path = args.get_one::<String>("apk_path").unwrap();
+    let debug = args.get_flag("debug");
+    let json_output = args.get_flag("json");
+    let thread = _get_worker_count(args)?;
+    let class_raw = args.get_one::<String>("class_name").unwrap();
+    let method_raw = args.get_one::<String>("method_name").map(String::as_str);
+    let desc_raw = args.get_one::<String>("descriptor").map(String::as_str);
+
+    let (dalvik_class, method_name, descriptor) =
+        parse_target_class_and_method(class_raw, method_raw, desc_raw)?;
+
+    let apk_handler = ApkHandler::new(apk_path, debug, thread);
+    let (dex_name, output) =
+        apk_handler.try_get_method(&dalvik_class, &method_name, descriptor.as_deref())?;
+
+    let text = if json_output {
+        let item = GetMethodJsonItem {
+            class: &dalvik_class,
+            dex: &dex_name,
+            matched_methods: output
+                .matched_methods
+                .iter()
+                .map(MatchedMethodDto::from)
+                .collect(),
+            source: &output.output.source,
+            member_references: output
+                .output
+                .member_references
+                .iter()
+                .map(MemberRefDto::from)
+                .collect(),
+            resource_references: output
+                .output
+                .resource_references
+                .iter()
+                .map(ResourceRefDto::from)
+                .collect(),
+        };
+        serde_json::to_string_pretty(&item)
+            .map_err(|error| format!("cannot serialize JSON: {error}"))?
+    } else {
+        output.output.source
+    };
+
+    if let Some(output_path) = args.get_one::<String>("output") {
+        write_text(output_path, &text)?;
+    }
+    writeln!(out, "{text}").map_err(|e| format!("cannot write output: {e}"))?;
+
+    if debug {
+        eprintln!(
+            "[DEBUG] getmethod class={dalvik_class} method={method_name} matched={} total={:.2} us",
+            output.matched_methods.len(),
+            t_start.elapsed().as_secs_f64() * 1_000_000.0
+        );
+    }
+    Ok(())
+}
+
+fn _handle_callgraph(args: &ArgMatches, mut out: impl Write) -> Result<(), String> {
+    let t_start = Instant::now();
+    let apk_path = args.get_one::<String>("apk_path").unwrap();
+    let debug = args.get_flag("debug");
+    let json_output = args.get_flag("json");
+    let thread = _get_worker_count(args)?;
+    let class_raw = args.get_one::<String>("class_name").unwrap();
+    let method_raw = args.get_one::<String>("method_name").map(String::as_str);
+    let desc_raw = args.get_one::<String>("descriptor").map(String::as_str);
+    let direction = args
+        .get_one::<String>("direction")
+        .map(|s| CallDirection::parse(s))
+        .transpose()?
+        .unwrap_or(CallDirection::Callees);
+    let depth = args.get_one::<usize>("depth").copied().unwrap_or(2);
+    let max_nodes = args.get_one::<usize>("max_nodes").copied().unwrap_or(200);
+
+    let (dalvik_class, method_name, descriptor) =
+        parse_target_class_and_method(class_raw, method_raw, desc_raw)?;
+
+    let apk_handler = ApkHandler::new(apk_path, debug, thread);
+    let graph = apk_handler.try_callgraph(
+        &dalvik_class,
+        &method_name,
+        descriptor.as_deref(),
+        direction,
+        depth,
+        max_nodes,
+    )?;
+
+    let text = if json_output {
+        serde_json::to_string_pretty(&graph)
+            .map_err(|error| format!("cannot serialize JSON: {error}"))?
+    } else {
+        graph.format_tree()
+    };
+
+    if let Some(output_path) = args.get_one::<String>("output") {
+        write_text(output_path, &text)?;
+    }
+    if json_output {
+        writeln!(out, "{text}").map_err(|e| format!("cannot write output: {e}"))?;
+    } else {
+        write!(out, "{text}").map_err(|e| format!("cannot write output: {e}"))?;
+    }
+
+    if debug {
+        eprintln!(
+            "[DEBUG] callgraph nodes={} edges={} truncated={} total={:.2} us",
+            graph.nodes.len(),
+            graph.edges.len(),
+            graph.truncated,
             t_start.elapsed().as_secs_f64() * 1_000_000.0
         );
     }
@@ -895,13 +1169,20 @@ pub fn _build_main_parser() -> Command {
                  rust_ASC findrefs app.apk method notify --class com.poc.Main\n  \
                  rust_ASC findrefs app.apk method notify --class poc --fuzzy-class -o method_refs.txt",
             ))
-            .subcommand(member_parser(
-                "field",
-                "field",
-                "examples:\n  rust_ASC findrefs app.apk field changeQuickRedirect\n  \
-                 rust_ASC findrefs app.apk field token --class com.poc.Main\n  \
-                 rust_ASC findrefs app.apk field token --class poc --fuzzy-class -o field_refs.txt",
-            )),
+            .subcommand(
+                member_parser(
+                    "field",
+                    "field",
+                    "examples:\n  rust_ASC findrefs app.apk field changeQuickRedirect\n  \
+                     rust_ASC findrefs app.apk field token --class com.poc.Main --access write\n  \
+                     rust_ASC findrefs app.apk field token --class poc --fuzzy-class -o field_refs.txt",
+                )
+                .arg(
+                    Arg::new("access")
+                        .long("access")
+                        .help("Filter field references by access kind: read, write, or all."),
+                ),
+            ),
     );
 
     let command = Command::new("rust_ASC")
@@ -949,6 +1230,87 @@ pub fn _build_main_parser() -> Command {
                     Arg::new("dalvik_class")
                         .num_args(0..)
                         .help("The Dalvik class name(s) to decompile (e.g., Lcom/poc/Main; or com.poc.Main)."),
+                ),
+        ))
+        .subcommand(common_args(
+            Command::new("getmethod")
+                .about("Decompile matching method body/bodies from a single class with minimal context.")
+                .arg(
+                    Arg::new("descriptor")
+                        .short('d')
+                        .long("descriptor")
+                        .help("Optional Dalvik parameter or full descriptor to disambiguate overloads."),
+                )
+                .arg(
+                    Arg::new("json")
+                        .long("json")
+                        .action(ArgAction::SetTrue)
+                        .help("Emit JSON with source, matched methods, member and resource metadata."),
+                )
+                .arg(
+                    Arg::new("output")
+                        .short('o')
+                        .long("output")
+                        .help("Also write decompiled method output to this file."),
+                )
+                .arg(Arg::new("apk_path").required(true).help("Path to the input APK file."))
+                .arg(
+                    Arg::new("class_name")
+                        .required(true)
+                        .help("Target class name (or combined Class->method target)."),
+                )
+                .arg(
+                    Arg::new("method_name")
+                        .help("Target method name (optionally with signature, e.g. foo(I)V)."),
+                ),
+        ))
+        .subcommand(common_args(
+            Command::new("callgraph")
+                .about("Build a bounded caller or callee call graph from a target class method.")
+                .arg(
+                    Arg::new("direction")
+                        .long("direction")
+                        .help("Traversal direction: callers or callees (default: callees)."),
+                )
+                .arg(
+                    Arg::new("depth")
+                        .long("depth")
+                        .value_parser(value_parser!(usize))
+                        .help("Maximum traversal depth from root method (default: 2)."),
+                )
+                .arg(
+                    Arg::new("max_nodes")
+                        .long("max-nodes")
+                        .value_parser(value_parser!(usize))
+                        .help("Maximum graph nodes before truncation (default: 200)."),
+                )
+                .arg(
+                    Arg::new("descriptor")
+                        .short('d')
+                        .long("descriptor")
+                        .help("Optional Dalvik parameter or full descriptor to disambiguate overloads."),
+                )
+                .arg(
+                    Arg::new("json")
+                        .long("json")
+                        .action(ArgAction::SetTrue)
+                        .help("Emit structured JSON call graph nodes and edges."),
+                )
+                .arg(
+                    Arg::new("output")
+                        .short('o')
+                        .long("output")
+                        .help("Also write call graph output to this file."),
+                )
+                .arg(Arg::new("apk_path").required(true).help("Path to the input APK file."))
+                .arg(
+                    Arg::new("class_name")
+                        .required(true)
+                        .help("Root class name (or combined Class->method target)."),
+                )
+                .arg(
+                    Arg::new("method_name")
+                        .help("Root method name (optionally with signature, e.g. foo(I)V)."),
                 ),
         ))
         .subcommand(common_args(
@@ -1068,6 +1430,88 @@ pub fn _build_main_parser() -> Command {
                 )
                 .arg(Arg::new("apk_path").required(true).help("Path to the input APK file.")),
         )
+        .subcommand(
+            Command::new("listres")
+                .about("List resources parsed on demand from resources.arsc in an APK.")
+                .arg(
+                    Arg::new("debug")
+                        .long("debug")
+                        .action(ArgAction::SetTrue)
+                        .help("Enable debug profiling output."),
+                )
+                .arg(
+                    Arg::new("res_type")
+                        .short('t')
+                        .long("type")
+                        .help("Filter by resource type (e.g. string, id, layout, drawable)."),
+                )
+                .arg(
+                    Arg::new("prefix")
+                        .long("prefix")
+                        .help("Filter by resource name or symbol prefix."),
+                )
+                .arg(
+                    Arg::new("json")
+                        .long("json")
+                        .action(ArgAction::SetTrue)
+                        .help("Emit resources as a JSON array."),
+                )
+                .arg(
+                    Arg::new("output")
+                        .short('o')
+                        .long("output")
+                        .help("Write resource list to this file instead of stdout."),
+                )
+                .arg(Arg::new("apk_path").required(true).help("Path to the input APK file.")),
+        )
+        .subcommand(
+            Command::new("findres")
+                .about("Search resources.arsc by ID (hex or decimal), type, name prefix, or value.")
+                .arg(
+                    Arg::new("debug")
+                        .long("debug")
+                        .action(ArgAction::SetTrue)
+                        .help("Enable debug profiling output."),
+                )
+                .arg(
+                    Arg::new("id")
+                        .long("id")
+                        .help("Exact resource ID in hex (0x7f0b0005) or decimal."),
+                )
+                .arg(
+                    Arg::new("res_type")
+                        .short('t')
+                        .long("type")
+                        .help("Filter by resource type (e.g. string, id, layout)."),
+                )
+                .arg(
+                    Arg::new("prefix")
+                        .long("prefix")
+                        .help("Filter by resource name or symbol prefix."),
+                )
+                .arg(
+                    Arg::new("value")
+                        .long("value")
+                        .help("Case insensitive substring filter over resource values."),
+                )
+                .arg(
+                    Arg::new("json")
+                        .long("json")
+                        .action(ArgAction::SetTrue)
+                        .help("Emit matched resources as a JSON array."),
+                )
+                .arg(
+                    Arg::new("output")
+                        .short('o')
+                        .long("output")
+                        .help("Also write matched resources to this file."),
+                )
+                .arg(Arg::new("apk_path").required(true).help("Path to the input APK file."))
+                .arg(
+                    Arg::new("query")
+                        .help("Resource ID (hex/decimal), symbol/name substring, or value substring."),
+                ),
+        )
         .subcommand(findrefs);
     #[cfg(feature = "mcp")]
     let command = command.subcommand(Command::new("mcp").about("Serve MCP tools over stdio."));
@@ -1094,11 +1538,15 @@ where
         #[cfg(feature = "mcp")]
         Some(("mcp", _)) => crate::mcp::run(),
         Some(("getclass", args)) => _handle_getclass(args, out),
+        Some(("getmethod", args)) => _handle_getmethod(args, out),
+        Some(("callgraph", args)) => _handle_callgraph(args, out),
         Some(("listclass", args)) => _handle_listclass(args, out),
         Some(("listmethod", args)) => _handle_listmethod(args, out),
         Some(("liststring", args)) => _handle_liststring(args, out),
         Some(("export", args)) => _handle_export(args),
         Some(("getmanifest", args)) => _handle_getmanifest(args, out),
+        Some(("listres", args)) => _handle_listres(args, out),
+        Some(("findres", args)) => _handle_findres(args, out),
         Some(("findrefs", args)) => _handle_findrefs(args, out),
         _ => Err("Unknown command".to_owned()),
     }
@@ -1127,11 +1575,15 @@ where
     let mut out = stdout.lock();
     match matches.subcommand() {
         Some(("getclass", args)) => _handle_getclass(args, &mut out),
+        Some(("getmethod", args)) => _handle_getmethod(args, &mut out),
+        Some(("callgraph", args)) => _handle_callgraph(args, &mut out),
         Some(("listclass", args)) => _handle_listclass(args, &mut out),
         Some(("listmethod", args)) => _handle_listmethod(args, &mut out),
         Some(("liststring", args)) => _handle_liststring(args, &mut out),
         Some(("export", args)) => _handle_export(args),
         Some(("getmanifest", args)) => _handle_getmanifest(args, &mut out),
+        Some(("listres", args)) => _handle_listres(args, &mut out),
+        Some(("findres", args)) => _handle_findres(args, &mut out),
         Some(("findrefs", args)) => _handle_findrefs(args, &mut out),
         _ => Err("Unknown command".to_owned()),
     }

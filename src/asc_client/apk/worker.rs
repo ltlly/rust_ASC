@@ -110,7 +110,7 @@ pub(crate) fn _findrefs_worker_records_from_buf_into(
     find_type: &str,
     find: &FindRefInput,
     aggregate: bool,
-    display: crate::asc_client::asc_handler::FindRefsDisplayOptions,
+    display: &crate::asc_client::asc_handler::FindRefsDisplayOptions,
     inflate_buf: &mut Vec<u8>,
     decompressor: &mut libdeflater::Decompressor,
 ) -> Result<(String, Vec<crate::asc_client::asc_handler::FindRefJsonRecord>, f64, f64, u32), String> {
